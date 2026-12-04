@@ -1,0 +1,11 @@
+# 1. 排除你的金鑰設定檔（最重要！）
+config.ini
+
+# 2. 排除 Python 虛擬環境與暫存檔（檔案很大，不需要上傳）
+.venv/
+__pycache__/
+*.py[cod]
+
+# 3. 排除個人編輯器設定與備份檔
+.vscode/
+app_backup.py
