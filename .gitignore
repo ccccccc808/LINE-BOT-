@@ -9,3 +9,4 @@ __pycache__/
 # 3. 排除個人編輯器設定與備份檔
 .vscode/
 app_backup.py
+.env

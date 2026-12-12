@@ -31,14 +31,39 @@ from linebot.v3.messaging import (
     TextMessage,
     AudioMessage
 )
-from azure.ai.textanalytics import (
-    TextAnalyticsClient,
-    AbstractiveSummaryAction
-)
+from dotenv import load_dotenv
+from openai import OpenAI
+
+load_dotenv()
 
 #Config Parser
 config = configparser.ConfigParser()
 config.read('config.ini')
+
+# Azure OpenAI Settings
+azure_openai_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")
+
+if not azure_openai_endpoint:
+    raise ValueError("找不到 AZURE_OPENAI_ENDPOINT，請檢查 .env")
+
+# 避免重複加入 /openai/v1/
+azure_openai_endpoint = azure_openai_endpoint.rstrip("/")
+
+if not azure_openai_endpoint.endswith("/openai/v1"):
+    azure_openai_endpoint += "/openai/v1"
+
+azure_openai_client = OpenAI(
+    api_key=os.getenv("AZURE_OPENAI_API_KEY"),
+    base_url=azure_openai_endpoint + "/"
+)
+
+azure_openai_model = os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT_NAME")
+
+if not azure_openai_model:
+    raise ValueError("找不到 AZURE_OPENAI_CHAT_DEPLOYMENT_NAME，請檢查 .env")
+
+print("Azure OpenAI Endpoint:", azure_openai_endpoint)
+print("Azure OpenAI Deployment:", azure_openai_model)
 
 # Azure Speech Settings
 speech_config = speechsdk.SpeechConfig(subscription=config['AzureSpeech']['SPEECH_KEY'], 
@@ -46,24 +71,11 @@ speech_config = speechsdk.SpeechConfig(subscription=config['AzureSpeech']['SPEEC
 audio_config = speechsdk.audio.AudioOutputConfig(use_default_speaker=True)
 UPLOAD_FOLDER = 'static'
 
-# Azure Language Settings
-language_endpoint = config["AzureLanguage"]["AZURE_LANGUAGE_ENDPOINT"]
-language_key = config["AzureLanguage"]["AZURE_LANGUAGE_KEY"]
-
-text_analytics_client = TextAnalyticsClient(
-    endpoint=language_endpoint,
-    credential=AzureKeyCredential(language_key)
-)
-
 # Translator Setup
 text_translator = TextTranslationClient(
     credential=AzureKeyCredential(config["AzureTranslator"]["Key"]),
     endpoint=config["AzureTranslator"]["EndPoint"],
     region=config["AzureTranslator"]["Region"],
-)
-text_analytics_client = TextAnalyticsClient(
-    endpoint=config["AzureLanguage"]["AZURE_LANGUAGE_ENDPOINT"],
-    credential=AzureKeyCredential(config["AzureLanguage"]["AZURE_LANGUAGE_KEY"])
 )
 
 app = Flask(__name__)
@@ -106,16 +118,13 @@ def message_text(event):
     # 1. 取得使用者傳來的新聞
     user_input = event.message.text
     print("收到 LINE 新聞，字數：", len(user_input))
-    # 2. 產生中文摘要
-    summary = summarize_news(user_input)
+    # 2. 判斷新聞語言並產生中英文摘要
+    summary, english_summary = summarize_news(user_input)
 
     print("========== 中文摘要完成 ==========")
     print(summary)
 
-    # 3. 將中文摘要翻譯成英文
-    english_summary, detected_language = azure_translate(summary)
-
-    print("========== 英文翻譯完成 ==========")
+    print("========== 英文摘要完成 ==========")
     print(english_summary)
 
     # 4. 產生中文音檔
@@ -203,99 +212,129 @@ def azure_translate_chinese(user_input, target_language):
 # Azure News Summarization
 
 
+
+
 def summarize_news(user_input):
     print("進入 summarize_news()")
 
-    # Step 1. Convert Traditional Chinese to Simplified Chinese
-    simplified_text = azure_translate_chinese(
-        user_input,
-        "zh-Hans"
+    instructions = """
+你是一位專業的國際新聞編輯，負責將新聞整理成精確、容易理解的雙語摘要。
+
+請仔細閱讀使用者提供的完整新聞，先理解事件的背景、發展、原因與結果，再撰寫摘要。摘要必須忠實反映原文，不可只進行文字縮短，也不可為了讓內容更流暢而改變原意。
+
+【摘要原則】
+
+1. **優先保留新聞核心事件與重要資訊**
+   - 優先呈現新聞最重要的事件，不要只挑選數字或個別人物發言。
+   - 保留重要人物、組織、地點、時間及關鍵數據，但不需要羅列所有細節。
+   - 適度保留能具體呈現新聞特色的代表性資訊，例如人物經歷、產品特色、特色料理、地點或具體事例，避免將具有辨識度的內容過度概括成抽象描述。
+   - 刪除重複資訊、枝節及不影響理解的內容。
+
+2. **盡可能呈現事件的前因後果**
+   - 發生了什麼事？
+   - 為什麼會發生？有哪些重要背景或原因？
+   - 造成了什麼影響或結果？
+   - 如果原文有明確交代事件背景、發生原因或後續影響，應適度納入摘要，不可只描述事件表面現象。
+
+3. **忠實呈現因果關係，不可自行推測**
+   - 如果新聞有明確的因果關係，應清楚呈現，不要將不同事件或單純同時發生的現象寫成因果關係。
+   - 如果原文沒有交代原因或結果，不可以自行編造或補充新聞中沒有提及的資訊。
+   - 不可將原文僅描述的特色、個別評價或單一事件，擴大解讀為整體性的成果或影響。
+
+4. **區分客觀事實與人物觀點**
+   - 對於新聞中的分析、預測及推測性內容，應保留原文的歸因與不確定性，例如「外界擔憂」、「專家認為」、「可能」、「恐將」等表述。
+   - 不可將媒體分析、受訪者的推測或個人觀點，改寫成已經發生或確定會發生的事實。
+   - 整理人物發言及承諾時，必須忠實保留原文的語氣、條件與限制，不可將「盡可能」、「研議」、「評估」等有條件的表態，改寫成確定承諾或已完成的事實。
+
+5. **完整呈現多方立場及爭議焦點**
+   - 如果新聞涉及多方立場或意見交鋒，應保留各方最核心的主張及其主要理由，不要只概括成支持與反對。
+   - 如果不同立場對同一議題提出不同的數據、成本估算或風險評估，應適度保留其差異，並清楚標示這些內容是各方的主張，而非已確認的事實。
+
+6. **避免過度延伸人物動機及民眾反應**
+   - 不要將原文未明確表達的民眾情緒、動機或訴求自行延伸成結論。
+   - 對於現場抗議、人物發言及事件反應，應以原文提供的具體資訊為依據。
+
+7. **依照新聞性質辨識重要資訊**
+   - 財經及市場新聞應注意保留重要的市場變動、關鍵數據、影響因素及相關人士的分析。
+   - 政治及公共政策新聞應注意保留政策內容、各方立場、爭議焦點及可能影響。
+   - 科技及產業新聞應注意保留技術特色、產品差異、產業背景及重要發展。
+   - 社會、人物及生活新聞應注意保留事件經過、人物背景、具體特色及具有代表性的事例。
+   - 以上分類僅供辨識資訊的參考，應依照原文實際內容決定摘要重點，不可為了符合分類而自行補充資訊。
+
+8. **確保摘要忠實且精簡**
+   - 摘要應以原文資訊為依據，不能為了讓內容更完整或更流暢而自行補充未經證實的資訊。
+   - 在保留核心事件、重要背景及關鍵資訊的前提下，刪除重複與次要細節。
+   - 精簡不等於抽象化，不可為了縮短篇幅而將重要的具體資訊全部改寫成籠統形容詞或結論。
+   - 不可為了追求摘要長度而犧牲理解新聞所必要的重要資訊。
+
+【輸出要求】
+
+請產生兩份內容一致的摘要：
+
+第一份：繁體中文摘要
+- 使用台灣常用的繁體中文。
+- 以 2 至 4 句為原則，依照新聞複雜程度適度調整。
+- 讓沒有讀過原文的人也能理解事件、重要背景及其意義。
+- 優先確保內容精確與完整，不可為了符合句數而刪除重要資訊。
+
+第二份：英文摘要
+- 使用自然、清楚的英文。
+- 以 2 至 4 句為原則，依照新聞複雜程度適度調整。
+- 必須與繁體中文摘要保留相同的核心事件、重要背景、原因、結果及關鍵資訊。
+- 不可因為翻譯或英文表達習慣而省略中文摘要中的重要內容，也不可自行增加原文沒有提及的資訊。
+
+【輸出格式】
+
+請嚴格使用以下兩個標題，不要加入其他開場白或結尾：
+
+【繁體中文摘要】
+（中文摘要）
+
+【English Summary】
+（英文摘要）
+"""
+
+    print("開始呼叫 Azure OpenAI")
+
+    response = azure_openai_client.responses.create(
+        model=azure_openai_model,
+        instructions=instructions,
+        input=user_input
     )
 
-    # Step 2. Prepare the document
-    documents = [simplified_text]
+    result_text = response.output_text.strip()
 
-    # Step 3. Start abstractive summarization
-    poller = text_analytics_client.begin_analyze_actions(
-        documents,
-        language="zh-hans",
-        display_name="News Summarization",
-        actions=[
-            AbstractiveSummaryAction(sentence_count=2)
-        ],
+    print("\n========== Azure OpenAI 原始輸出 ==========")
+    print(result_text)
+    print("==========================================")
+
+    # 分離繁體中文與英文摘要
+    chinese_marker = "【繁體中文摘要】"
+    english_marker = "【English Summary】"
+
+    if chinese_marker not in result_text or english_marker not in result_text:
+        raise Exception("Azure OpenAI 輸出格式不符合預期")
+
+    chinese_part, english_part = result_text.split(
+        english_marker, 1
     )
 
-    # Step 4. Get summarization results
-    document_results = poller.result()
+    traditional_summary = chinese_part.replace(
+        chinese_marker, ""
+    ).strip()
 
-    summary = ""
+    english_summary = english_part.strip()
 
-    # Step 5. Extract summary
-    for doc, action_results in zip(documents, document_results):
-        for result in action_results:
+    if not traditional_summary or not english_summary:
+        raise Exception("Azure OpenAI 沒有產生完整的中英文摘要")
 
-            print("Result kind:", result.kind)
-            print("Is error:", result.is_error)
-
-            if result.kind == "AbstractiveSummarization":
-                for item in result.summaries:
-                    summary += item.text + "\n"
-
-            if result.is_error:
-                print("Error code:", result.error.code)
-                print("Error message:", result.error.message)
-
-    print("Azure 原始摘要：")
-    print(summary)
-
-    if not summary.strip():
-        raise Exception("Azure 沒有產生任何摘要")
-
-
-    # Step 6. Summarize again to make it shorter
-    print("開始第二階段摘要")
-
-    short_documents = [summary]
-
-    short_poller = text_analytics_client.begin_analyze_actions(
-        short_documents,
-        language="zh-hans",
-        display_name="Short News Summarization",
-        actions=[
-        AbstractiveSummaryAction(sentence_count=1)
-        ],
-    )
-
-    short_results = short_poller.result()
-
-    short_summary = ""
-
-    for doc, action_results in zip(short_documents, short_results):
-        for result in action_results:
-
-            if result.kind == "AbstractiveSummarization":
-                for item in result.summaries:
-                    short_summary += item.text + "\n"
-
-            if result.is_error:
-                print("第二階段摘要錯誤：", result.error.message)
-
-    if not short_summary.strip():
-        raise Exception("第二階段摘要沒有產生結果")
-
-    print("第二階段摘要結果：")
-    print(short_summary)
-
-    # Step 7. Convert summary back to Traditional Chinese
-    traditional_summary = azure_translate_chinese(
-        short_summary,
-        "zh-Hant"
-    )
-
-    print("最終中文摘要：")
+    print("\n========== 繁體中文摘要 ==========")
     print(traditional_summary)
 
-    return traditional_summary
+    print("\n========== 英文摘要 ==========")
+    print(english_summary)
+
+    return traditional_summary, english_summary
 
 
 def azure_translate(user_input):
@@ -380,26 +419,6 @@ def azure_speech(user_input, detected_language, file_name):
             print("Error details:", cancellation_details.error_details)
 
         return None
-
-# Test Azure Speech
-
-test_chinese = "台灣經濟近期表現有所改善。"
-test_english = "Taiwan's economy has shown improvement recently."
-
-chinese_duration = azure_speech(
-    test_chinese,
-    "zh-Hant",
-    "chinese_audio.mp3"
-)
-
-english_duration = azure_speech(
-    test_english,
-    "en",
-    "english_audio.mp3"
-)
-
-print("中文音檔長度：", chinese_duration)
-print("英文音檔長度：", english_duration)
 
 if __name__ == "__main__":
     app.run()
